@@ -19,7 +19,53 @@ $prefs = [
     'high_legibility'   => '0',
 ];
 
-$otpSessionKey = 'sc_pwd_otp_patient_' . $uid;
+$otpCookieName = 'sc_pwd_otp_p_' . substr(hash('sha256', $uid), 0, 12);
+$otpSecret = (string) (getenv('SUPABASE_SERVICE_ROLE_KEY') ?: (getenv('SUPABASE_ANON_KEY') ?: 'serenitycare-otp-secret'));
+
+$setOtpCookie = function (string $email) use ($otpCookieName, $otpSecret): void {
+    $payload = base64_encode(json_encode([
+        'email'      => $email,
+        'expires_at' => time() + 600,
+    ]));
+    $sig = hash_hmac('sha256', $payload, $otpSecret);
+    setcookie($otpCookieName, $payload . '.' . $sig, [
+        'expires'  => time() + 600,
+        'path'     => '/',
+        'httponly' => true,
+        'samesite' => 'Lax',
+        'secure'   => is_https(),
+    ]);
+};
+
+$getOtpCookie = function () use ($otpCookieName, $otpSecret): ?array {
+    $raw = (string) ($_COOKIE[$otpCookieName] ?? '');
+    if ($raw === '' || strpos($raw, '.') === false) {
+        return null;
+    }
+    [$payload, $sig] = explode('.', $raw, 2);
+    $expected = hash_hmac('sha256', $payload, $otpSecret);
+    if (!hash_equals($expected, $sig)) {
+        return null;
+    }
+    $decoded = json_decode((string) base64_decode($payload), true);
+    if (!is_array($decoded) || empty($decoded['email']) || empty($decoded['expires_at'])) {
+        return null;
+    }
+    if ((int) $decoded['expires_at'] < time()) {
+        return null;
+    }
+    return $decoded;
+};
+
+$clearOtpCookie = function () use ($otpCookieName): void {
+    setcookie($otpCookieName, '', [
+        'expires'  => time() - 3600,
+        'path'     => '/',
+        'httponly' => true,
+        'samesite' => 'Lax',
+        'secure'   => is_https(),
+    ]);
+};
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     if (!csrf_valid()) {
@@ -31,10 +77,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $otpRes = sb_send_otp($userEmail);
             $otpHttp = (int) ($otpRes['status'] ?? 0);
             if ($otpHttp >= 200 && $otpHttp < 300) {
-                $_SESSION[$otpSessionKey] = [
-                    'email'      => $userEmail,
-                    'expires_at' => time() + 600,
-                ];
+                $setOtpCookie($userEmail);
                 $msg = 'A Gmail verification code was sent to ' . $userEmail . '. Enter it below along with your new password.';
             } else {
                 $err = 'Could not send the Gmail verification code. Please check Supabase Email Auth settings and try again.';
@@ -65,7 +108,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $passwordChanged = false;
 
         if ($newPass !== '' || $confirmPass !== '' || $otpCode !== '') {
-            $pendingOtp = $_SESSION[$otpSessionKey] ?? null;
+            $pendingOtp = $getOtpCookie();
 
             if ($newPass === '' || $confirmPass === '') {
                 $err = 'Enter and confirm your new password to update it.';
@@ -75,17 +118,18 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $err = 'New password must be at least 6 characters long.';
             } elseif ($userEmail === '') {
                 $err = 'No email address is linked to your student account.';
-            } elseif (!is_array($pendingOtp) || ($pendingOtp['expires_at'] ?? 0) < time()) {
-                $err = 'Click "Send Gmail Code" first and enter your verification code within 10 minutes.';
             } elseif ($otpCode === '') {
                 $err = 'Please enter the Gmail verification code sent to ' . $userEmail . '.';
+            } elseif ($pendingOtp === null && $otpCode === '') {
+                $err = 'Click "Send Gmail Code" first and enter your verification code within 10 minutes.';
             } else {
-                $verifyRes = sb_verify_otp($userEmail, $otpCode, 'email');
+                $verifyEmail = ($pendingOtp !== null && !empty($pendingOtp['email'])) ? (string) $pendingOtp['email'] : $userEmail;
+                $verifyRes = sb_verify_otp($verifyEmail, $otpCode, 'email');
                 $vStatus = (int) ($verifyRes['status'] ?? 0);
                 $vData = is_array($verifyRes['data'] ?? null) ? $verifyRes['data'] : [];
 
                 if ($vStatus < 200 || $vStatus >= 300) {
-                    $err = 'Invalid or expired Gmail verification code. Please request a new code and try again.';
+                    $err = 'Invalid or expired Gmail verification code. Click "Send Gmail Code" and try again.';
                 } else {
                     $activeToken = !empty($vData['access_token']) ? (string) $vData['access_token'] : $token;
                     if (!empty($vData['access_token'])) {
@@ -98,7 +142,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     if (!sb_update_password($activeToken, $newPass)) {
                         $err = 'Gmail code verified, but updating the password failed. Please sign in again and retry.';
                     } else {
-                        unset($_SESSION[$otpSessionKey]);
+                        $clearOtpCookie();
                         $passwordChanged = true;
                         audit_from($me, 'password_changed', 'user', $uid, 'Updated account password after Gmail OTP verification in patient settings.');
                     }
@@ -140,7 +184,6 @@ page_start('patient', 'Settings', '/patient/settings.php', 'Student Privacy & Se
             <?php if ($err): ?><div class="alert error"><?php echo e($err); ?></div><?php endif; ?>
 
             <div class="settings-hub">
-                <!-- Settings Tabs -->
                 <div class="settings-header-tabs">
                     <button type="button" class="settings-tab-btn active" data-target="patient-privacy"><?php echo icon('shield'); ?> Student Privacy</button>
                     <button type="button" class="settings-tab-btn" data-target="patient-reminders"><?php echo icon('bell'); ?> Reminders &amp; Alerts</button>
@@ -151,7 +194,6 @@ page_start('patient', 'Settings', '/patient/settings.php', 'Student Privacy & Se
                 <form method="POST" action="/patient/settings.php">
                     <?php echo csrf_field(); ?>
 
-                    <!-- Tab 1: Student Privacy & Anonymity -->
                     <div id="patient-privacy" class="settings-section-pane">
                         <div class="settings-card">
                             <div class="settings-card-header">
@@ -187,7 +229,6 @@ page_start('patient', 'Settings', '/patient/settings.php', 'Student Privacy & Se
                         </div>
                     </div>
 
-                    <!-- Tab 2: Reminders & Alerts -->
                     <div id="patient-reminders" class="settings-section-pane" style="display:none;">
                         <div class="settings-card">
                             <div class="settings-card-header">
@@ -238,7 +279,6 @@ page_start('patient', 'Settings', '/patient/settings.php', 'Student Privacy & Se
                         </div>
                     </div>
 
-                    <!-- Tab 3: Appearance & Neumorphism UI -->
                     <div id="patient-ui" class="settings-section-pane" style="display:none;">
                         <div class="settings-card">
                             <div class="settings-card-header">
@@ -286,7 +326,6 @@ page_start('patient', 'Settings', '/patient/settings.php', 'Student Privacy & Se
                         </div>
                     </div>
 
-                    <!-- Tab 4: Crisis & Support -->
                     <div id="patient-support" class="settings-section-pane" style="display:none;">
                         <div class="settings-card">
                             <div class="settings-card-header">
@@ -314,7 +353,6 @@ page_start('patient', 'Settings', '/patient/settings.php', 'Student Privacy & Se
                         </div>
                     </div>
 
-                    <!-- Account Password + Gmail OTP Verification -->
                     <div class="settings-card" style="margin-top: 20px;">
                         <div class="settings-card-header">
                             <h3>Student Account Password (Gmail Verification)</h3>
