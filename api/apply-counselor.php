@@ -6,6 +6,24 @@ $msg = '';
 $err = '';
 $appRef = '';
 
+function sc_applications_fallback_path(): string {
+    if (isset($_SERVER['VERCEL']) || is_dir('/tmp')) {
+        return '/tmp/sc_counselor_applications.json';
+    }
+    $dir = __DIR__ . '/../includes/data';
+    if (!is_dir($dir)) {
+        @mkdir($dir, 0755, true);
+    }
+    return $dir . '/counselor_applications.json';
+}
+
+function sc_save_application_fallback(array $record): void {
+    $path = sc_applications_fallback_path();
+    $existing = file_exists($path) ? (json_decode((string) file_get_contents($path), true) ?: []) : [];
+    $existing[] = $record;
+    @file_put_contents($path, json_encode($existing, JSON_PRETTY_PRINT));
+}
+
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     if (!csrf_valid()) {
         $err = 'Your session has expired. Please refresh the page and try again.';
@@ -16,30 +34,29 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $degree      = trim($_POST['degree'] ?? '');
         $licenseType = trim($_POST['license_type'] ?? 'RGC');
         $licenseNo   = trim($_POST['license_no'] ?? '');
-        $experience  = (int) ($_POST['experience_years'] ?? 0);
+        $experience  = max(0, min(50, (int) ($_POST['experience_years'] ?? 0)));
         $specs       = trim($_POST['specializations'] ?? '');
         $coverNote   = trim($_POST['cover_note'] ?? '');
 
-        if ($name === '' || strlen($name) < 3) {
+        if ($name === '' || mb_strlen($name) < 3) {
             $err = 'Please provide your full legal name.';
         } elseif (!filter_var($email, FILTER_VALIDATE_EMAIL)) {
             $err = 'Please enter a valid email address (e.g. counselor@domain.edu).';
-        } elseif ($phone === '' || strlen($phone) < 7) {
+        } elseif ($phone === '' || mb_strlen($phone) < 7) {
             $err = 'Please provide a valid contact telephone or mobile number.';
         } elseif ($licenseNo === '') {
             $err = 'Please provide your PRC license registration number or accreditation ID.';
         } else {
-            // Handle Resume File Upload
             $resumeFile = $_FILES['resume'] ?? null;
             $resumePath = '';
             $resumeName = '';
             $resumeDataUrl = '';
 
-            if (!$resumeFile || $resumeFile['error'] === UPLOAD_ERR_NO_FILE) {
+            if (!$resumeFile || ($resumeFile['error'] ?? UPLOAD_ERR_NO_FILE) === UPLOAD_ERR_NO_FILE) {
                 $err = 'Please attach your updated Resume or Curriculum Vitae (PDF, DOCX, or Image).';
-            } elseif ($resumeFile['error'] !== UPLOAD_ERR_OK) {
-                $err = 'File upload error (Code: ' . $resumeFile['error'] . '). Please try again.';
-            } elseif ($resumeFile['size'] > 5242880) { // 5MB limit
+            } elseif (($resumeFile['error'] ?? UPLOAD_ERR_OK) !== UPLOAD_ERR_OK) {
+                $err = 'File upload error (Code: ' . (int) $resumeFile['error'] . '). Please try again.';
+            } elseif (($resumeFile['size'] ?? 0) > 5242880) {
                 $err = 'Resume file must be 5 MB or smaller.';
             } else {
                 $ext = strtolower(pathinfo($resumeFile['name'], PATHINFO_EXTENSION));
@@ -48,21 +65,27 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     $err = 'Please upload a valid document format (.pdf, .doc, .docx, .jpg, .png).';
                 } else {
                     $uploadDir = __DIR__ . '/../uploads/resumes';
-                    if (!is_dir($uploadDir)) {
+                    if (!isset($_SERVER['VERCEL']) && !is_dir($uploadDir)) {
                         @mkdir($uploadDir, 0755, true);
                     }
-                    $safeBase = preg_replace('/[^a-zA-Z0-9_-]/', '_', pathinfo($resumeFile['name'], PATHINFO_FILENAME));
                     $targetFilename = 'resume_' . date('Ymd_His') . '_' . bin2hex(random_bytes(4)) . '.' . $ext;
                     $targetPath = $uploadDir . '/' . $targetFilename;
 
-                    if (@move_uploaded_file($resumeFile['tmp_name'], $targetPath)) {
+                    if (!isset($_SERVER['VERCEL']) && @move_uploaded_file($resumeFile['tmp_name'], $targetPath)) {
                         $resumePath = '/uploads/resumes/' . $targetFilename;
                         $resumeName = $resumeFile['name'];
                     } else {
-                        // Fallback: read directly and convert to data URI
                         $bin = @file_get_contents($resumeFile['tmp_name']);
-                        if ($bin) {
-                            $mime = $ext === 'pdf' ? 'application/pdf' : 'application/octet-stream';
+                        if ($bin !== false && $bin !== '') {
+                            $mimeMap = [
+                                'pdf'  => 'application/pdf',
+                                'doc'  => 'application/msword',
+                                'docx' => 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+                                'jpg'  => 'image/jpeg',
+                                'jpeg' => 'image/jpeg',
+                                'png'  => 'image/png',
+                            ];
+                            $mime = $mimeMap[$ext] ?? 'application/octet-stream';
                             $resumeDataUrl = 'data:' . $mime . ';base64,' . base64_encode($bin);
                             $resumeName = $resumeFile['name'];
                         }
@@ -74,46 +97,47 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         'full_name'        => $name,
                         'email'            => $email,
                         'phone'            => $phone,
-                        'degree'           => $degree,
+                        'degree'           => $degree !== '' ? $degree : null,
                         'license_type'     => $licenseType,
                         'license_no'       => $licenseNo,
                         'experience_years' => $experience,
-                        'specializations'  => $specs,
-                        'cover_note'       => $coverNote,
-                        'resume_file'      => $resumePath ?: $resumeDataUrl,
-                        'resume_name'      => $resumeName,
+                        'specializations'  => $specs !== '' ? $specs : null,
+                        'cover_note'       => $coverNote !== '' ? $coverNote : null,
+                        'resume_file'      => $resumePath ?: ($resumeDataUrl ?: null),
+                        'resume_name'      => $resumeName !== '' ? $resumeName : null,
                         'status'           => 'pending_review',
                         'submitted_at'     => date('c'),
                     ];
 
-                    // Store in local backup store (handles Vercel read-only filesystem)
-                    $dataFile = (isset($_SERVER['VERCEL']) || (!is_dir(__DIR__ . '/../includes/data') && !@mkdir(__DIR__ . '/../includes/data', 0755, true)))
-                        ? '/tmp/sc_counselor_applications.json'
-                        : __DIR__ . '/../includes/data/counselor_applications.json';
-                    $dataDir = dirname($dataFile);
-                    if ($dataDir !== '/tmp' && !is_dir($dataDir)) { @mkdir($dataDir, 0755, true); }
-                    $allApps = file_exists($dataFile) ? (json_decode(file_get_contents($dataFile), true) ?: []) : [];
-                    $allApps[] = $appRecord;
-                    @file_put_contents($dataFile, json_encode($allApps, JSON_PRETTY_PRINT));
+                    $sbRes = sb_request(
+                        'POST',
+                        'counselor_applications',
+                        '',
+                        $appRecord,
+                        null,
+                        'return=representation'
+                    );
 
-                    // Attempt saving to Supabase if table exists
-                    @sb_request('POST', 'counselor_applications', '', $appRecord);
-
-                    // Notify Administrators
-                    $admRes = @sb_request('GET', 'profiles', 'select=id&role=eq.admin&limit=5');
-                    if ($admRes['status'] === 200 && is_array($admRes['data'])) {
-                        foreach ($admRes['data'] as $adm) {
-                            create_notification(
-                                $adm['id'],
-                                'New Counselor Applicant: ' . $name,
-                                $name . ' (' . $licenseType . ' #' . $licenseNo . ') applied for a guidance counselor position and submitted their resume.',
-                                'application'
-                            );
+                    if ($sbRes['status'] === 200 || $sbRes['status'] === 201) {
+                        $admRes = @sb_request('GET', 'profiles', 'select=id&role=eq.admin&limit=5');
+                        if (($admRes['status'] ?? 0) === 200 && is_array($admRes['data'])) {
+                            foreach ($admRes['data'] as $adm) {
+                                create_notification(
+                                    $adm['id'],
+                                    'New Counselor Applicant: ' . $name,
+                                    $name . ' (' . $licenseType . ' #' . $licenseNo . ') applied for a guidance counselor position and submitted their resume.',
+                                    'application'
+                                );
+                            }
                         }
-                    }
 
-                    $appRef = $appId;
-                    $msg = 'Thank you for your application! Your credentials and resume have been submitted to the SerenityCare Academic Guidance Board.';
+                        $appRef = $appId;
+                        $msg = 'Thank you for your application! Your credentials and resume have been submitted to the SerenityCare Academic Guidance Board.';
+                    } else {
+                        // Keep a local fallback copy if available, but report the DB error clearly
+                        sc_save_application_fallback($appRecord);
+                        $err = 'Could not save your application to the database (HTTP ' . (int) ($sbRes['status'] ?? 0) . '). Please verify the counselor_applications table in Supabase.';
+                    }
                 }
             }
         }
@@ -200,7 +224,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 </head>
 <body class="auth-body" style="align-items: flex-start; padding: 40px 18px; min-height: 100vh;">
     <div class="apply-container">
-        <!-- Top bar with brand and light/dark theme toggle -->
         <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 24px; flex-wrap: wrap; gap: 14px;">
             <a href="/landing.php" class="auth-brand" style="margin-bottom: 0; text-decoration: none; display: inline-flex; align-items: center; gap: 12px;">
                 <span class="brand-mark">S</span>

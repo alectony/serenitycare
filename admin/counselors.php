@@ -7,28 +7,94 @@ $token = $me['token'];
 $msg = '';
 $err = '';
 
-// Load counselor job applications
-$appsFile = __DIR__ . '/../includes/data/counselor_applications.json';
-$applications = file_exists($appsFile) ? (json_decode(file_get_contents($appsFile), true) ?: []) : [];
+function sc_admin_load_applications($token, &$err): array {
+    $res = sb_request(
+        'GET',
+        'counselor_applications',
+        'select=*&order=submitted_at.desc',
+        null,
+        $token
+    );
+
+    if ($res['status'] === 200 && is_array($res['data'])) {
+        return $res['data'];
+    }
+
+    if ($res['status'] !== 404) {
+        $err = 'Could not load counselor applications from Supabase (HTTP ' . (int) ($res['status'] ?? 0) . ').';
+    }
+
+    $candidates = [
+        '/tmp/sc_counselor_applications.json',
+        __DIR__ . '/../includes/data/counselor_applications.json',
+    ];
+    foreach ($candidates as $path) {
+        if (file_exists($path)) {
+            $decoded = json_decode((string) file_get_contents($path), true);
+            if (is_array($decoded) && !empty($decoded)) {
+                return array_reverse($decoded);
+            }
+        }
+    }
+
+    return [];
+}
+
+function sc_admin_update_application_status($token, string $appId, string $newStatus, string $adminId): bool {
+    $payload = [
+        'status'      => $newStatus,
+        'reviewed_by' => $adminId,
+        'reviewed_at' => date('c'),
+    ];
+
+    $res = sb_request(
+        'PATCH',
+        'counselor_applications',
+        'id=eq.' . urlencode($appId),
+        $payload,
+        $token,
+        'return=representation'
+    );
+
+    $ok = ($res['status'] === 200 || $res['status'] === 204);
+
+    foreach (['/tmp/sc_counselor_applications.json', __DIR__ . '/../includes/data/counselor_applications.json'] as $path) {
+        if (file_exists($path)) {
+            $list = json_decode((string) file_get_contents($path), true);
+            if (is_array($list)) {
+                $changed = false;
+                foreach ($list as &$item) {
+                    if (($item['id'] ?? '') === $appId) {
+                        $item['status'] = $newStatus;
+                        $changed = true;
+                    }
+                }
+                unset($item);
+                if ($changed) {
+                    @file_put_contents($path, json_encode($list, JSON_PRETTY_PRINT));
+                }
+            }
+        }
+    }
+
+    return $ok;
+}
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     if (!csrf_valid()) {
         $err = 'Session expired. Please reload the page and try again.';
     } elseif (($_POST['action'] ?? '') === 'app_status') {
-        $appId = $_POST['app_id'] ?? '';
-        $newAppStatus = $_POST['new_status'] ?? 'reviewed';
-        $updated = false;
-        foreach ($applications as &$ap) {
-            if ($ap['id'] === $appId) {
-                $ap['status'] = $newAppStatus;
-                $updated = true;
-                break;
-            }
-        }
-        if ($updated) {
-            @file_put_contents($appsFile, json_encode($applications, JSON_PRETTY_PRINT));
-            $msg = 'Application ' . $appId . ' status changed to ' . ucfirst($newAppStatus) . '.';
+        $appId = trim($_POST['app_id'] ?? '');
+        $newAppStatus = trim($_POST['new_status'] ?? 'reviewed');
+        $allowedAppStatuses = ['pending_review', 'reviewed', 'interview', 'accepted', 'rejected', 'archived'];
+
+        if ($appId === '' || !in_array($newAppStatus, $allowedAppStatuses, true)) {
+            $err = 'Invalid application status update.';
+        } elseif (sc_admin_update_application_status($token, $appId, $newAppStatus, $me['user']['id'])) {
+            $msg = 'Application ' . $appId . ' status changed to ' . ucfirst(str_replace('_', ' ', $newAppStatus)) . '.';
             audit_from($me, 'counselor_app_' . $newAppStatus, 'application', $appId);
+        } else {
+            $err = 'Could not update application status in Supabase.';
         }
     } else {
         $id = $_POST['counselor_id'] ?? '';
@@ -42,16 +108,20 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $newStatus = $map[$action];
             $ok = true;
 
-            if ($newStatus === 'verified') {   // a counselor must have submitted credentials first
+            if ($newStatus === 'verified') {
                 $d = sb_request('GET', 'counselor_details', 'select=license_number&counselor_id=eq.' . urlencode($id), null, $token);
                 $ok = ($d['status'] === 200 && !empty($d['data'][0]['license_number']));
-                if (!$ok) { $err = 'This counselor has not submitted a license number yet, so they cannot be verified.'; }
+                if (!$ok) {
+                    $err = 'This counselor has not submitted a license number yet, so they cannot be verified.';
+                }
             }
             if ($ok) {
                 $r = sb_request('POST', 'counselor_verifications', 'on_conflict=counselor_id', [
-                    'counselor_id' => $id, 'status' => $newStatus,
-                    'note' => $note !== '' ? mb_substr($note, 0, 300) : null,
-                    'reviewed_by' => $me['user']['id'], 'reviewed_at' => date('c'),
+                    'counselor_id' => $id,
+                    'status'       => $newStatus,
+                    'note'         => $note !== '' ? mb_substr($note, 0, 300) : null,
+                    'reviewed_by'  => $me['user']['id'],
+                    'reviewed_at'  => date('c'),
                 ], $token, 'resolution=merge-duplicates,return=representation');
                 if ($r['status'] === 200 || $r['status'] === 201) {
                     audit_from($me, 'counselor_' . $newStatus, 'user', $id, $note);
@@ -64,17 +134,27 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     }
 }
 
+$applications = sc_admin_load_applications($token, $err);
+
 $cr = sb_request('GET', 'profiles', 'select=id,full_name,email,is_active&role=eq.counselor&order=full_name.asc', null, $token);
 $failed = ($cr['status'] !== 200 || !is_array($cr['data']));
 $counselors = $failed ? [] : $cr['data'];
 
 $details = [];
 $dr = sb_request('GET', 'counselor_details', 'select=counselor_id,specialization,license_number', null, $token);
-if ($dr['status'] === 200 && is_array($dr['data'])) { foreach ($dr['data'] as $d) { $details[$d['counselor_id']] = $d; } }
+if ($dr['status'] === 200 && is_array($dr['data'])) {
+    foreach ($dr['data'] as $d) {
+        $details[$d['counselor_id']] = $d;
+    }
+}
 
 $verif = [];
 $vr = sb_request('GET', 'counselor_verifications', 'select=counselor_id,status,note,reviewed_at', null, $token);
-if ($vr['status'] === 200 && is_array($vr['data'])) { foreach ($vr['data'] as $v) { $verif[$v['counselor_id']] = $v; } }
+if ($vr['status'] === 200 && is_array($vr['data'])) {
+    foreach ($vr['data'] as $v) {
+        $verif[$v['counselor_id']] = $v;
+    }
+}
 
 $rows = [];
 foreach ($counselors as $c) {
@@ -85,18 +165,22 @@ foreach ($counselors as $c) {
     $rows[] = $c;
 }
 $counts = ['pending' => 0, 'verified' => 0, 'rejected' => 0];
-foreach ($rows as $r) { $counts[$r['status']]++; }
+foreach ($rows as $r) {
+    $counts[$r['status']]++;
+}
 
 $filter = $_GET['status'] ?? 'pending';
 $allowedFilters = ['all', 'pending', 'verified', 'rejected', 'applications'];
-if (!in_array($filter, $allowedFilters, true)) { $filter = 'pending'; }
+if (!in_array($filter, $allowedFilters, true)) {
+    $filter = 'pending';
+}
 $shown = $filter === 'all' ? $rows : array_values(array_filter($rows, fn($r) => $r['status'] === $filter));
 
 page_start('admin', 'Counselor Verification', '/admin/counselors.php', 'Counselor Staffing & Verification', 'Manage counselor credentials, hiring applications, and booking permissions.');
 ?>
             <?php if ($msg): ?><div class="alert success"><?php echo e($msg); ?></div><?php endif; ?>
             <?php if ($err): ?><div class="alert error"><?php echo e($err); ?></div><?php endif; ?>
-                
+
             <div class="stats">
                 <?php echo stat_card('Pending review', $counts['pending'], 'Awaiting staff decision', 'clock'); ?>
                 <?php echo stat_card('Verified', $counts['verified'], 'Can receive student bookings', 'shield'); ?>
@@ -131,31 +215,31 @@ page_start('admin', 'Counselor Verification', '/admin/counselors.php', 'Counselo
                                 </tr>
                             </thead>
                             <tbody>
-                                <?php foreach (array_reverse($applications) as $app): ?>
+                                <?php foreach ($applications as $app): ?>
                                     <tr>
                                         <td>
-                                            <strong><?php echo e($app['full_name']); ?></strong><br>
-                                            <small><?php echo e($app['email']); ?> &bull; <?php echo e($app['phone']); ?></small><br>
-                                            <small style="color:var(--muted);"><?php echo e(fmt_dt($app['submitted_at'])); ?></small>
+                                            <strong><?php echo e($app['full_name'] ?? ''); ?></strong><br>
+                                            <small><?php echo e($app['email'] ?? ''); ?> &bull; <?php echo e($app['phone'] ?? ''); ?></small><br>
+                                            <small style="color:var(--muted);"><?php echo e(fmt_dt($app['submitted_at'] ?? '')); ?></small>
                                         </td>
                                         <td>
-                                            <span class="status active" style="font-size:11px;padding:2px 6px;"><?php echo e($app['license_type']); ?></span>
-                                            <strong style="font-size:13px;display:block;margin-top:2px;">#<?php echo e($app['license_no']); ?></strong>
-                                            <small style="color:var(--ink-secondary);"><?php echo e($app['degree'] ?: 'Degree on file'); ?></small>
+                                            <span class="status active" style="font-size:11px;padding:2px 6px;"><?php echo e($app['license_type'] ?? 'RGC'); ?></span>
+                                            <strong style="font-size:13px;display:block;margin-top:2px;">#<?php echo e($app['license_no'] ?? ''); ?></strong>
+                                            <small style="color:var(--ink-secondary);"><?php echo e(($app['degree'] ?? '') ?: 'Degree on file'); ?></small>
                                         </td>
                                         <td>
-                                            <strong><?php echo (int) $app['experience_years']; ?> Years</strong><br>
-                                            <small style="color:var(--ink-secondary);"><?php echo e($app['specializations'] ?: 'General counseling'); ?></small>
+                                            <strong><?php echo (int) ($app['experience_years'] ?? 0); ?> Years</strong><br>
+                                            <small style="color:var(--ink-secondary);"><?php echo e(($app['specializations'] ?? '') ?: 'General counseling'); ?></small>
                                             <?php if (!empty($app['cover_note'])): ?>
                                                 <div style="font-size:11.5px;color:var(--muted);margin-top:4px;max-width:240px;line-height:1.4;">&ldquo;<?php echo e(mb_strimwidth($app['cover_note'], 0, 90, '...')); ?>&rdquo;</div>
                                             <?php endif; ?>
                                         </td>
                                         <td>
                                             <?php if (!empty($app['resume_file'])): ?>
-                                                <a href="<?php echo e($app['resume_file']); ?>" target="_blank" download="<?php echo e($app['resume_name'] ?: 'Resume'); ?>" class="btn-sm" style="display:inline-flex;align-items:center;gap:4px;">
+                                                <a href="<?php echo e($app['resume_file']); ?>" target="_blank" download="<?php echo e(($app['resume_name'] ?? '') ?: 'Resume'); ?>" class="btn-sm" style="display:inline-flex;align-items:center;gap:4px;">
                                                     <?php echo icon('file'); ?> Download CV
                                                 </a>
-                                                <small style="display:block;font-size:10.5px;color:var(--muted);margin-top:2px;max-width:130px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;"><?php echo e($app['resume_name']); ?></small>
+                                                <small style="display:block;font-size:10.5px;color:var(--muted);margin-top:2px;max-width:130px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;"><?php echo e($app['resume_name'] ?? ''); ?></small>
                                             <?php else: ?>
                                                 <small style="color:var(--muted);">No file attached</small>
                                             <?php endif; ?>
@@ -163,12 +247,12 @@ page_start('admin', 'Counselor Verification', '/admin/counselors.php', 'Counselo
                                         <td>
                                             <div style="display:flex;flex-direction:column;gap:6px;">
                                                 <span class="status <?php echo in_array($app['status'] ?? '', ['interview', 'accepted']) ? 'active' : (($app['status'] ?? '') === 'rejected' ? 'rejected' : 'pending'); ?>" style="font-size:11px;">
-                                                    <?php echo e(ucfirst(str_replace('_', ' ', $app['status'] ?? 'pending'))); ?>
+                                                    <?php echo e(ucfirst(str_replace('_', ' ', $app['status'] ?? 'pending_review'))); ?>
                                                 </span>
                                                 <form method="POST" action="/admin/counselors.php?status=applications" style="display:flex;gap:4px;flex-wrap:wrap;">
                                                     <?php echo csrf_field(); ?>
                                                     <input type="hidden" name="action" value="app_status">
-                                                    <input type="hidden" name="app_id" value="<?php echo e($app['id']); ?>">
+                                                    <input type="hidden" name="app_id" value="<?php echo e($app['id'] ?? ''); ?>">
                                                     <?php if (($app['status'] ?? '') !== 'interview'): ?>
                                                         <button type="submit" name="new_status" value="interview" class="btn-success-sm" title="Invite applicant for interview">Interview</button>
                                                     <?php endif; ?>
