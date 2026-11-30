@@ -6,26 +6,6 @@ $msg = '';
 $err = '';
 $appRef = '';
 
-function sc_supabase_api_key(): ?string {
-    $candidates = [
-        defined('SUPABASE_ANON_KEY') ? SUPABASE_ANON_KEY : null,
-        defined('SUPABASE_KEY') ? SUPABASE_KEY : null,
-        defined('SB_ANON_KEY') ? SB_ANON_KEY : null,
-        $_ENV['SUPABASE_ANON_KEY'] ?? null,
-        $_ENV['SUPABASE_KEY'] ?? null,
-        $_ENV['NEXT_PUBLIC_SUPABASE_ANON_KEY'] ?? null,
-        getenv('SUPABASE_ANON_KEY') ?: null,
-        getenv('SUPABASE_KEY') ?: null,
-        getenv('NEXT_PUBLIC_SUPABASE_ANON_KEY') ?: null,
-    ];
-    foreach ($candidates as $val) {
-        if (is_string($val) && trim($val) !== '') {
-            return trim($val);
-        }
-    }
-    return null;
-}
-
 function sc_applications_fallback_path(): string {
     if (isset($_SERVER['VERCEL']) || is_dir('/tmp')) {
         return '/tmp/sc_counselor_applications.json';
@@ -129,18 +109,16 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         'submitted_at'     => date('c'),
                     ];
 
-                    $apiKey = sc_supabase_api_key();
-                    $sbRes = sb_request(
+                    $sbRes = sb_service_request(
                         'POST',
                         'counselor_applications',
                         '',
                         $appRecord,
-                        $apiKey,
-                        'return=representation'
+                        'return=minimal'
                     );
 
-                    if (($sbRes['status'] ?? 0) === 200 || ($sbRes['status'] ?? 0) === 201) {
-                        $admRes = @sb_request('GET', 'profiles', 'select=id&role=eq.admin&limit=5', null, $apiKey);
+                    if (($sbRes['status'] ?? 0) >= 200 && ($sbRes['status'] ?? 0) < 300) {
+                        $admRes = @sb_service_request('GET', 'profiles', 'select=id&role=eq.admin&limit=5', null, 'return=representation');
                         if (($admRes['status'] ?? 0) === 200 && is_array($admRes['data'])) {
                             foreach ($admRes['data'] as $adm) {
                                 create_notification(
@@ -160,7 +138,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         if (is_array($sbRes['data'] ?? null) && !empty($sbRes['data']['message'])) {
                             $detail = ' (' . $sbRes['data']['message'] . ')';
                         }
-                        $err = 'Could not save your application to the database (HTTP ' . (int) ($sbRes['status'] ?? 0) . ')' . $detail . '. Please verify RLS policies and API key configuration.';
+                        $err = 'Could not save your application to the database (HTTP ' . (int) ($sbRes['status'] ?? 0) . ')' . $detail . '.';
                     }
                 }
             }

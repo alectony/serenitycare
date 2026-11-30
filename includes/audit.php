@@ -68,14 +68,17 @@ function settings_days($settings) {
  */
 function create_notification($userId, $title, $message, $type = 'system', $token = null) {
     if (!$userId) return false;
-    $res = sb_request('POST', 'notifications', '', [
+    $payload = [
         'user_id'    => $userId,
         'title'      => mb_substr((string) $title, 0, 150),
         'message'    => mb_substr((string) $message, 0, 500),
         'type'       => $type,
         'is_read'    => false,
         'created_at' => date('c'),
-    ], $token, 'return=minimal');
+    ];
+    $res = $token
+        ? sb_request('POST', 'notifications', '', $payload, $token, 'return=minimal')
+        : sb_service_request('POST', 'notifications', '', $payload, 'return=minimal');
 
     // Also persist in local notifications backup
     // Vercel serverless has read-only filesystem — use /tmp instead
@@ -134,4 +137,3 @@ function generate_google_meet_link($seed = '') {
     $p3 = ''; for ($i = 0; $i < 3; $i++) { $p3 .= $chars[random_int(0, 25)]; }
     return 'https://meet.google.com/' . $p1 . '-' . $p2 . '-' . $p3;
 }
-
