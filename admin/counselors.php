@@ -7,6 +7,144 @@ $token = $me['token'];
 $msg = '';
 $err = '';
 
+function sc_gmail_config(): array {
+    $user = trim((string) (getenv('GMAIL_SMTP_USER') ?: ($_ENV['GMAIL_SMTP_USER'] ?? '')));
+    $pass = preg_replace('/\s+/', '', (string) (getenv('GMAIL_SMTP_PASS') ?: ($_ENV['GMAIL_SMTP_PASS'] ?? '')));
+    $host = trim((string) (getenv('GMAIL_SMTP_HOST') ?: ($_ENV['GMAIL_SMTP_HOST'] ?? 'smtp.gmail.com')));
+    $port = (int) (getenv('GMAIL_SMTP_PORT') ?: ($_ENV['GMAIL_SMTP_PORT'] ?? 587));
+    return [
+        'user' => $user,
+        'pass' => $pass,
+        'host' => $host !== '' ? $host : 'smtp.gmail.com',
+        'port' => $port > 0 ? $port : 587,
+    ];
+}
+
+function sc_smtp_read($fp): string {
+    $data = '';
+    while (($line = fgets($fp, 515)) !== false) {
+        $data .= $line;
+        if (isset($line[3]) && $line[3] === ' ') {
+            break;
+        }
+    }
+    return $data;
+}
+
+function sc_smtp_cmd($fp, string $cmd, array $expectedCodes): bool {
+    fwrite($fp, $cmd . "\r\n");
+    $resp = sc_smtp_read($fp);
+    $code = (int) substr($resp, 0, 3);
+    return in_array($code, $expectedCodes, true);
+}
+
+function sc_send_interview_gmail(string $toEmail, string $toName, string $appId, string $licenseType, string $licenseNo): array {
+    $cfg = sc_gmail_config();
+    if ($cfg['user'] === '' || $cfg['pass'] === '') {
+        return ['ok' => false, 'error' => 'Set GMAIL_SMTP_USER and GMAIL_SMTP_PASS in Vercel Environment Variables first.'];
+    }
+    if (!filter_var($toEmail, FILTER_VALIDATE_EMAIL)) {
+        return ['ok' => false, 'error' => 'Applicant email is missing or invalid.'];
+    }
+
+    $cleanName = str_replace(["\r", "\n"], ' ', $toName !== '' ? $toName : 'Applicant');
+    $cleanEmail = str_replace(["\r", "\n"], '', $toEmail);
+    $subject = 'SerenityCare Guidance Counselor Interview Invitation (' . $appId . ')';
+
+    $bodyText = "Hello {$cleanName},\n\n"
+        . "Thank you for applying for a Guidance Counselor role with SerenityCare.\n"
+        . "We have reviewed your application ({$appId}) and credential ({$licenseType} #{$licenseNo}) and would like to invite you for an interview.\n\n"
+        . "Please reply to this email with your preferred date and time availability so our team can confirm your schedule.\n\n"
+        . "Best regards,\n"
+        . "SerenityCare Administration & Counseling Committee";
+
+    $headers = [
+        'Date: ' . date('r'),
+        'From: SerenityCare <' . $cfg['user'] . '>',
+        'Reply-To: ' . $cfg['user'],
+        'To: ' . $cleanName . ' <' . $cleanEmail . '>',
+        'Subject: ' . $subject,
+        'MIME-Version: 1.0',
+        'Content-Type: text/plain; charset=UTF-8',
+        'Content-Transfer-Encoding: 8bit',
+    ];
+    $message = implode("\r\n", $headers) . "\r\n\r\n" . str_replace("\n", "\r\n", $bodyText) . "\r\n.";
+
+    $ctx = stream_context_create([
+        'ssl' => [
+            'verify_peer' => true,
+            'verify_peer_name' => true,
+            'allow_self_signed' => false,
+        ],
+    ]);
+
+    $transport = ($cfg['port'] === 465) ? 'ssl://' . $cfg['host'] . ':' . $cfg['port'] : 'tcp://' . $cfg['host'] . ':' . $cfg['port'];
+    $fp = @stream_socket_client($transport, $errno, $errstr, 12, STREAM_CLIENT_CONNECT, $ctx);
+    if (!$fp) {
+        return ['ok' => false, 'error' => 'SMTP connection failed: ' . ($errstr ?: 'Unable to connect')];
+    }
+    stream_set_timeout($fp, 12);
+
+    $greeting = sc_smtp_read($fp);
+    if ((int) substr($greeting, 0, 3) !== 220) {
+        fclose($fp);
+        return ['ok' => false, 'error' => 'Unexpected SMTP greeting.'];
+    }
+
+    if (!sc_smtp_cmd($fp, 'EHLO serenitycare.app', [250])) {
+        fclose($fp);
+        return ['ok' => false, 'error' => 'SMTP EHLO rejected.'];
+    }
+
+    if ($cfg['port'] !== 465) {
+        if (!sc_smtp_cmd($fp, 'STARTTLS', [220])) {
+            fclose($fp);
+            return ['ok' => false, 'error' => 'SMTP STARTTLS failed.'];
+        }
+        if (!@stream_socket_enable_crypto($fp, true, STREAM_CRYPTO_METHOD_TLSv1_2_CLIENT | STREAM_CRYPTO_METHOD_TLSv1_3_CLIENT)) {
+            fclose($fp);
+            return ['ok' => false, 'error' => 'TLS encryption handshake failed.'];
+        }
+        if (!sc_smtp_cmd($fp, 'EHLO serenitycare.app', [250])) {
+            fclose($fp);
+            return ['ok' => false, 'error' => 'SMTP EHLO after STARTTLS rejected.'];
+        }
+    }
+
+    if (!sc_smtp_cmd($fp, 'AUTH LOGIN', [334])) {
+        fclose($fp);
+        return ['ok' => false, 'error' => 'SMTP AUTH LOGIN not accepted.'];
+    }
+    if (!sc_smtp_cmd($fp, base64_encode($cfg['user']), [334])) {
+        fclose($fp);
+        return ['ok' => false, 'error' => 'SMTP username rejected.'];
+    }
+    if (!sc_smtp_cmd($fp, base64_encode($cfg['pass']), [235])) {
+        fclose($fp);
+        return ['ok' => false, 'error' => 'Gmail App Password rejected. Check GMAIL_SMTP_PASS.'];
+    }
+    if (!sc_smtp_cmd($fp, 'MAIL FROM:<' . $cfg['user'] . '>', [250])) {
+        fclose($fp);
+        return ['ok' => false, 'error' => 'MAIL FROM rejected.'];
+    }
+    if (!sc_smtp_cmd($fp, 'RCPT TO:<' . $cleanEmail . '>', [250, 251])) {
+        fclose($fp);
+        return ['ok' => false, 'error' => 'RCPT TO rejected.'];
+    }
+    if (!sc_smtp_cmd($fp, 'DATA', [354])) {
+        fclose($fp);
+        return ['ok' => false, 'error' => 'DATA command rejected.'];
+    }
+    if (!sc_smtp_cmd($fp, $message, [250])) {
+        fclose($fp);
+        return ['ok' => false, 'error' => 'Message body rejected by Gmail.'];
+    }
+
+    sc_smtp_cmd($fp, 'QUIT', [221, 250]);
+    fclose($fp);
+    return ['ok' => true, 'error' => ''];
+}
+
 function sc_admin_load_applications($token, &$err): array {
     $res = sb_request(
         'GET',
@@ -38,6 +176,15 @@ function sc_admin_load_applications($token, &$err): array {
     }
 
     return [];
+}
+
+function sc_admin_find_application(array $apps, string $appId): ?array {
+    foreach ($apps as $app) {
+        if (($app['id'] ?? '') === $appId) {
+            return $app;
+        }
+    }
+    return null;
 }
 
 function sc_admin_update_application_status($token, string $appId, string $newStatus, string $adminId): bool {
@@ -93,6 +240,23 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         } elseif (sc_admin_update_application_status($token, $appId, $newAppStatus, $me['user']['id'])) {
             $msg = 'Application ' . $appId . ' status changed to ' . ucfirst(str_replace('_', ' ', $newAppStatus)) . '.';
             audit_from($me, 'counselor_app_' . $newAppStatus, 'application', $appId);
+
+            if ($newAppStatus === 'interview') {
+                $currentApps = sc_admin_load_applications($token, $err);
+                $targetApp = sc_admin_find_application($currentApps, $appId);
+                $mailRes = sc_send_interview_gmail(
+                    (string) ($targetApp['email'] ?? ''),
+                    (string) ($targetApp['full_name'] ?? ''),
+                    $appId,
+                    (string) ($targetApp['license_type'] ?? 'RGC'),
+                    (string) ($targetApp['license_no'] ?? '')
+                );
+                if ($mailRes['ok']) {
+                    $msg .= ' Interview Gmail invitation sent to ' . ($targetApp['email'] ?? '') . '.';
+                } else {
+                    $err = 'Status updated to Interview, but Gmail was not sent: ' . $mailRes['error'];
+                }
+            }
         } else {
             $err = 'Could not update application status in Supabase.';
         }
@@ -304,3 +468,29 @@ page_start('admin', 'Counselor Verification', '/admin/counselors.php', 'Counselo
                 <?php endif; ?>
             </div>
 <?php page_end(); ?>
+```[cite: 1, 11]
+
+### Step-by-Step Buttons to Press in Vercel & Test
+
+<Steps>
+  <Step subtitle="Google Account" title="Create a 16-character Gmail App Password">
+    In your sending Google Account, turn on **2-Step Verification**, go to **Security** -> **App passwords**, create one for your app, and copy the 16-character password (spaces do not matter).
+    *Verification:* Google displays a 16-character password once upon creation.
+  </Step>
+  <Step subtitle="Vercel Dashboard" title="Open your project's Environment Variables">
+    On `vercel.com`, click your project (`serenitycare-drab`) -> click **Settings** (top/side navigation) -> click **Environment Variables**[cite: 21].
+    *Verification:* The list of environment variables for your project opens.
+  </Step>
+  <Step subtitle="Vercel Dashboard" title="Add GMAIL_SMTP_USER and GMAIL_SMTP_PASS">
+    Click **Add New**, enter `GMAIL_SMTP_USER` and your sender Gmail address, click **Save**, then click **Add New** again, enter `GMAIL_SMTP_PASS` and the 16-character App Password, and click **Save**.
+    *Verification:* Both `GMAIL_SMTP_USER` and `GMAIL_SMTP_PASS` appear in the Environment Variables list.
+  </Step>
+  <Step subtitle="Vercel Dashboard" title="Redeploy so Vercel loads the new variables">
+    Push the updated `admin/counselors.php` to Git (or in Vercel, click **Deployments** -> click the **...** menu on your latest deployment -> click **Redeploy** -> confirm **Redeploy**).
+    *Verification:* The deployment status changes to **Ready**.
+  </Step>
+  <Step subtitle="SerenityCare Admin" title="Click Interview and check the applicant inbox">
+    Log in as admin on `/admin/counselors.php`, open **Resumes / Hiring**, and click **Interview** on an applicant row[cite: 1, 22].
+    *Verification:* A green confirmation banner appears saying the status changed and the Gmail interview invitation was sent, and the email arrives in the applicant's Gmail inbox.
+  </Step>
+</Steps>
